@@ -1,87 +1,85 @@
-import React, {useEffect, useState} from 'react';
-import {ScrollView, StyleSheet, Text, RefreshControl} from 'react-native';
-import CodePush from '@code-push-next/react-native-code-push';
+import React, {useEffect, useRef} from 'react';
+import {AppState, ScrollView, StyleSheet, Text} from 'react-native';
+import codePush, {RemotePackage} from '@code-push-next/react-native-code-push';
 
 const App = () => {
-  const [statusCode, setStatusCode] = useState<string | undefined>();
-  const [jsonMetadata, setJsonMetadata] = useState<object>();
-  const [refreshing, setRefreshing] = useState<boolean>(false);
-
-  const SyncStatusNameMap: Record<number, string> = Object.entries(
-    CodePush.SyncStatus,
-  )
-    .filter(([_, value]) => typeof value === 'number')
-    .reduce((acc, [key, value]) => {
-      acc[value as number] = key;
-      return acc;
-    }, {} as Record<number, string>);
-
-  const syncWithCodePush = async () => {
-    setRefreshing(true);
-    try {
-      await CodePush.sync(
-        {
-          updateDialog: true,
-          installMode: CodePush.InstallMode.IMMEDIATE,
-          mandatoryInstallMode: CodePush.InstallMode.IMMEDIATE,
-        },
-        status => {
-          const statusName = SyncStatusNameMap[status];
-          setStatusCode(statusName);
-        },
-      );
-      await getCodePushMetadata();
-    } catch (e) {
-      console.warn('CodePush sync failed', e);
-    } finally {
-      setRefreshing(false);
-    }
-  };
-
-  const getCodePushMetadata = async () => {
-    const metadata = await CodePush.getUpdateMetadata();
-    if (metadata) {
-      const json = {
-        appVersion: metadata.appVersion,
-        deploymentKey: metadata.deploymentKey,
-        description: metadata.description,
-        failedInstall: metadata.failedInstall,
-        isFirstRun: metadata.isFirstRun,
-        isMandatory: metadata.isMandatory,
-        isPending: metadata.isPending,
-        label: metadata.label,
-        packageHash: metadata.packageHash,
-        packageSize: metadata.packageSize,
-      };
-      setJsonMetadata(json);
-    } else {
-      setJsonMetadata(undefined);
-    }
-  };
+  const appState = useRef(AppState.currentState);
 
   useEffect(() => {
-    syncWithCodePush();
+    codePush.notifyAppReady();
+
+    // Check on app start
+    checkAndApplyUpdate();
+
+    // Check when app resumes from background
+    const subscription = AppState.addEventListener('change', nextAppState => {
+      if (
+        appState.current.match(/inactive|background/) &&
+        nextAppState === 'active'
+      ) {
+        checkAndApplyUpdate();
+      }
+      appState.current = nextAppState;
+    });
+
+    return () => subscription.remove();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const checkAndApplyUpdate = async () => {
+    try {
+      const update = await codePush.checkForUpdate();
+      console.log(update);
+
+      if (!update) {
+        console.log('[CodePush] No update available');
+        return;
+      }
+
+      console.log('[CodePush] Update found:', update.label);
+
+      // For mandatory updates, download and restart immediately
+      // For optional updates, you might want to show a dialog first
+      if (update.isMandatory) {
+        await downloadAndRestart(update);
+      } else {
+        // Optional: Show dialog to user
+        // For now, just apply silently
+        await downloadAndRestart(update);
+      }
+    } catch (error) {
+      console.error('[CodePush] Error:', error);
+    }
+  };
+
+  const downloadAndRestart = async (update: RemotePackage) => {
+    try {
+      const newPackage = await update.download(progress => {
+        const percent = Math.round(
+          (progress.receivedBytes / progress.totalBytes) * 100,
+        );
+        console.log(`[CodePush] Download progress: ${percent}%`);
+      });
+
+      await newPackage.install(codePush.InstallMode.ON_NEXT_RESTART);
+
+      console.log('[CodePush] Restarting app...');
+      codePush.restartApp();
+    } catch (error) {
+      console.error('[CodePush] Download/Install failed:', error);
+    }
+  };
+
   return (
-    <ScrollView
-      contentContainerStyle={styles.container}
-      refreshControl={
-        <RefreshControl refreshing={refreshing} onRefresh={syncWithCodePush} />
-      }>
+    <ScrollView contentContainerStyle={styles.container}>
       <Text style={styles.text}>APP</Text>
-      {statusCode && <Text style={styles.text}>Status: {statusCode}</Text>}
-      {!jsonMetadata ? (
-        <Text style={styles.text}>No CodePush Installed</Text>
-      ) : (
-        <Text>{JSON.stringify(jsonMetadata, null, 2)}</Text>
-      )}
     </ScrollView>
   );
 };
 
-export default App;
+const codePushOptions = {
+  checkFrequency: codePush.CheckFrequency.MANUAL,
+};
 
 const styles = StyleSheet.create({
   container: {
@@ -96,3 +94,5 @@ const styles = StyleSheet.create({
     color: 'black',
   },
 });
+
+export default codePush(codePushOptions)(App);
